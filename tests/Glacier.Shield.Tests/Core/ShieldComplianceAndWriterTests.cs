@@ -48,7 +48,7 @@ public sealed class ShieldComplianceAndWriterTests
             // Sibling prefix path (repo_out.md) MUST be allowed outside C:\...\repo\
             string siblingReport = Path.Combine(tempRoot, "repo_out.md");
             string written = SafeReportWriter.WriteReport(siblingReport, "report-v1", [scannedDir], overwriteReport: false);
-            Assert.Equal(Path.GetFullPath(siblingReport), written);
+            Assert.Equal(SafeReportWriter.ResolveFinalCanonicalTarget(siblingReport), written);
 
             // Duplicate write without --overwrite-report MUST fail (CreateNew)
             Assert.Throws<IOException>(() =>
