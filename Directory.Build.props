@@ -1,0 +1,17 @@
+<Project>
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))"
+          Condition="Exists($([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../')))" />
+  <PropertyGroup Condition="'$(Company)' == ''">
+    <Company>Glacier Software</Company>
+    <Product>Glacier.Shield (glacier-pqc)</Product>
+    <Copyright>Copyright (c) 2026 Ian Cowley</Copyright>
+    <Authors>Ian Cowley</Authors>
+    <Deterministic>true</Deterministic>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS1591;CS8981</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="CodeChangeDateUtc" Value="2026-12-04" />
+    <AssemblyMetadata Include="RulesetDateUtc" Value="2026-12-04" />
+  </ItemGroup>
+</Project>

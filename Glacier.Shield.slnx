@@ -1,0 +1,13 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Release" />
+  </Configurations>
+  <Folder Name="/src/">
+    <Project Path="src/Glacier.Shield.Core/Glacier.Shield.Core.csproj" />
+    <Project Path="src/Glacier.Shield.Cli/Glacier.Shield.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Glacier.Shield.Tests/Glacier.Shield.Tests.csproj" />
+  </Folder>
+</Solution>
