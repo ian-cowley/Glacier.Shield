@@ -82,7 +82,7 @@ public sealed class ShieldComplianceAndWriterTests
             {
                 string colonPath = Path.Combine(tempRoot, "host:443.md");
                 string writtenColon = SafeReportWriter.WriteReport(colonPath, "colon-ok", [scannedDir], overwriteReport: false);
-                Assert.Equal(Path.GetFullPath(colonPath), writtenColon);
+                Assert.Equal(SafeReportWriter.ResolveFinalCanonicalTarget(colonPath), writtenColon);
             }
             Assert.Throws<ArgumentException>(() =>
                 SafeReportWriter.WriteReport(@"\\.\NUL", "x"));
