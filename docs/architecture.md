@@ -87,4 +87,4 @@ flowchart LR
 
 - Supports `Text`, `Markdown`, `Html` (standalone Obsidian/Glacial-Cyan HTML with `@media print` light theme and zero external assets), `Json` (native `ShieldJsonContext` serialization), `Cbom` (CycloneDX 1.6 JSON), and `Sarif` (SARIF 2.1.0 JSON).
 - **CLI Exit Codes:** `0` = success / below `--fail-on`, `1` = finding `>= --fail-on`, `2` = invalid CLI usage / all probes failed / `--out` guard rejection.
-- `ShieldJsonContext : JsonSerializerContext` ensures 100% reflection-free `PublishAot=true` compilation.
+- `ShieldJsonContext : JsonSerializerContext` provides 100% reflection-free `PublishAot=true` compilation.
