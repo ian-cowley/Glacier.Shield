@@ -63,7 +63,7 @@ glacier-pqc report --scan .\repo1 --tls example.com:443 --ssh bastion.example.co
 
 - [Glacier.Codec](https://github.com/ian-cowley/Glacier.Codec) — Pure C# FIPS 203 `ML-KEM`, FIPS 204 `ML-DSA`, FIPS 205 `SLH-DSA`, and `HybridKem` implementations
 - [Glacier.Remote](https://github.com/ian-cowley/Glacier.Remote) — LAN desktop transport secured with TLS 1.3 and `ML-KEM-1024 + HQC-256`
-- [Glacier.E2E.Tests](https://github.com/ian-cowley/Glacier.E2E.Tests) — Cross-tier secret-scanning and build-hygiene verification suite
+- [Glacier.Cluster](https://github.com/ian-cowley/Glacier.Cluster) — Multi-node compute runtime using `ML-KEM-1024 + HQC-256` authenticated transport
 - [Glacier.Cli](https://github.com/ian-cowley/Glacier.Cli) — Unified workspace CLI with repository security checks
 
 ## Credits & Support
