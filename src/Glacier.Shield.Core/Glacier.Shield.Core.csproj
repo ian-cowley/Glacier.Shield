@@ -13,6 +13,8 @@
     <PackageId>Glacier.Shield.Core</PackageId>
     <Description>Strictly read-only PQC readiness scanner, passive TLS/SSH probe engine, and advisory CBOM/SARIF reporter.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/ian-cowley/Glacier.Shield</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 
   <ItemGroup>
