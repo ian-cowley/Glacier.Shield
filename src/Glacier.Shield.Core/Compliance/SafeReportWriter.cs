@@ -83,11 +83,33 @@ public static class SafeReportWriter
             }
         }
 
-        FileMode mode = overwriteReport ? FileMode.Create : FileMode.CreateNew;
-        using var fs = new FileStream(canonicalOut, mode, FileAccess.Write, FileShare.None, 8192, FileOptions.SequentialScan);
-        using var writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        writer.Write(content);
-        writer.Flush();
+        // Write to a fresh FileMode.CreateNew sibling temp file and atomically rename to avoid
+        // symlink-swap TOCTOU races between the reparse check and FileMode.Create.
+        string tempPath = Path.Combine(
+            string.IsNullOrEmpty(parentDir) ? "." : parentDir,
+            ".glacier_shield_" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, FileOptions.SequentialScan))
+            using (var writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+            {
+                writer.Write(content);
+                writer.Flush();
+            }
+            File.Move(tempPath, canonicalOut, overwrite: overwriteReport);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+            }
+            catch
+            {
+                // Best-effort cleanup of temp file
+            }
+            throw;
+        }
 
         return canonicalOut;
     }

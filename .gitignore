@@ -15,6 +15,31 @@ appsettings.*.json
 *.vault
 *.secret
 
+# Glacier Standardized Secret & Local Credential Hygiene
+.env
+.env.*
+!.env.example
+.vault_pass
+*.pem
+*.key
+*.pfx
+*.p12
+*.cer
+*.crt
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+id_ecdsa
+*secret*
+appsettings.*.local.json
+appsettings.Secrets.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
 # IDE & OS
 .vs/
 .vscode/
