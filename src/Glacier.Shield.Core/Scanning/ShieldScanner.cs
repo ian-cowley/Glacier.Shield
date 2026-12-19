@@ -656,7 +656,7 @@ public static class ShieldScanner
                 return;
             }
 
-            byte[] buffer = ArrayPool<byte>.Shared.Rent((int)Math.Max(1, info.Length));
+            byte[]? buffer = null;
             int totalRead = 0;
 
             try
@@ -669,23 +669,26 @@ public static class ShieldScanner
                     4096,
                     FileOptions.SequentialScan))
                 {
-                    if (fs.Length > opts.MaxFileBytes)
+                    long openLen = fs.Length;
+                    if (openLen > opts.MaxFileBytes)
                     {
                         filesSkipped++;
                         diagnostics.Add(new ScanDiagnostic(
                             "OversizedFile",
                             filePath,
-                            $"Skipped file exceeding MaxFileBytes ({fs.Length} > {opts.MaxFileBytes}).",
+                            $"Skipped file exceeding MaxFileBytes ({openLen} > {opts.MaxFileBytes}).",
                             DiagnosticCategory.OversizedFile,
-                            $"File size ({fs.Length:N0} bytes) exceeds the {opts.MaxFileBytes:N0}-byte per-file cap.",
+                            $"File size ({openLen:N0} bytes) exceeds the {opts.MaxFileBytes:N0}-byte per-file cap.",
                             "Pass '--max-file-bytes <n>' (up to 16777216) to inspect larger files."));
                         return;
                     }
 
-                    int targetLen = (int)fs.Length;
-                    while (totalRead < targetLen)
+                    int targetLen = (int)Math.Max(0, openLen);
+                    buffer = ArrayPool<byte>.Shared.Rent(Math.Max(1, targetLen));
+                    int readCap = Math.Min(targetLen, buffer.Length);
+                    while (totalRead < readCap)
                     {
-                        int n = fs.Read(buffer, totalRead, targetLen - totalRead);
+                        int n = fs.Read(buffer, totalRead, readCap - totalRead);
                         if (n <= 0)
                         {
                             break;
@@ -712,8 +715,11 @@ public static class ShieldScanner
             }
             finally
             {
-                CryptographicOperations.ZeroMemory(buffer.AsSpan(0, totalRead));
-                ArrayPool<byte>.Shared.Return(buffer);
+                if (buffer != null)
+                {
+                    CryptographicOperations.ZeroMemory(buffer.AsSpan(0, totalRead));
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
