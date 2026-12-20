@@ -183,7 +183,15 @@ public static class SafeReportWriter
             var fi = new FileInfo(path);
             if (fi.LinkTarget != null)
             {
-                isDangling = !File.Exists(path) && !Directory.Exists(path);
+                try
+                {
+                    FileSystemInfo? finalTarget = fi.ResolveLinkTarget(returnFinalTarget: true);
+                    isDangling = finalTarget == null || (!File.Exists(finalTarget.FullName) && !Directory.Exists(finalTarget.FullName));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+                {
+                    isDangling = true;
+                }
                 return true;
             }
 

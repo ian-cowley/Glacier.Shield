@@ -1,0 +1,23 @@
+﻿{
+    "stryker-config":  {
+                           "configuration":  "Release",
+                           "reporters":  [
+                                             "progress",
+                                             "json",
+                                             "html"
+                                         ],
+                           "mutate":  [
+                                          "Models/ShieldModels.cs",
+                                          "Compliance/ShieldDeclarations.cs",
+                                          "Probing/ProbeOptions.cs",
+                                          "Reporting/ConsolidatedReportBuilder.cs"
+                                      ],
+                           "thresholds":  {
+                                              "low":  80,
+                                              "break":  80,
+                                              "high":  90
+                                          },
+                           "concurrency":  4,
+                           "project":  "Glacier.Shield.Core.csproj"
+                       }
+}
