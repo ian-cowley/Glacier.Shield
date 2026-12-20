@@ -18,8 +18,9 @@ public sealed class MutationHardeningTests : IDisposable
 
     public MutationHardeningTests()
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), "glacier_shield_mut_" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(_tempDir);
+        string rawTemp = Path.Combine(Path.GetTempPath(), "glacier_shield_mut_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(rawTemp);
+        _tempDir = SafeReportWriter.ResolveFinalCanonicalTarget(rawTemp);
     }
 
     public void Dispose()
