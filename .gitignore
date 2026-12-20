@@ -48,3 +48,10 @@ appsettings.Secrets.json
 *.suo
 .DS_Store
 Thumbs.db
+
+# Fuzzing & mutation testing local outputs
+fuzz-out/
+fuzz-corpus/
+fuzz-artifacts/
+.tools/
+StrykerOutput/
