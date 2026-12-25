@@ -30,6 +30,47 @@ public sealed class EntropyTests
         return buf;
     }
 
+    private static byte[] GenerateDeterministicSha256Stream(int byteCount, ReadOnlySpan<byte> seedLabel)
+    {
+        byte[] key = SHA256.HashData(seedLabel);
+        byte[] output = new byte[byteCount];
+        Span<byte> counterBlock = stackalloc byte[4];
+        Span<byte> digest = stackalloc byte[32];
+        int produced = 0;
+        uint counter = 1;
+        while (produced < byteCount)
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(counterBlock, counter++);
+            HMACSHA256.HashData(key, counterBlock, digest);
+            int take = Math.Min(32, byteCount - produced);
+            digest[..take].CopyTo(output.AsSpan(produced, take));
+            produced += take;
+        }
+        return output;
+    }
+
+    /// <summary>
+    /// Runs a live CSPRNG statistical test allowing one independent re-draw so CI does not
+    /// flake on the irreducible ~0.4% single-draw tail of four independent p >= 0.001 tests.
+    /// Broken RNGs fail 100% of both draws immediately.
+    /// </summary>
+    private static T AssertLivePasses<T>(Func<T> draw, Func<T, bool> passed, Func<T, string> describe, int maxAttempts = 2)
+    {
+        string lastDiag = string.Empty;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            T result = draw();
+            if (passed(result))
+            {
+                return result;
+            }
+            lastDiag = describe(result);
+        }
+
+        Assert.Fail($"Live entropy check failed on all {maxAttempts} independent draws. Last failure: {lastDiag}");
+        throw new InvalidOperationException("Unreachable.");
+    }
+
     [Fact]
     public void ShannonMath_MatchesReferenceSpecialFunctionValues()
     {
@@ -118,8 +159,17 @@ public sealed class EntropyTests
     [Fact]
     public void Gauntlet_OsCsprngPassesAllEightTestsAndHealthChecks()
     {
-        byte[] data = RandomNumberGenerator.GetBytes(131_072);
-        EntropyAssessmentReport report = ShannonEntropyGauntlet.Evaluate(data, "os-csprng-test");
+        // Deterministic single-shot positive control (zero retries).
+        byte[] det = GenerateDeterministicSha256Stream(131_072, "glacier-shield-gauntlet-pos-ctrl-v1"u8);
+        EntropyAssessmentReport detReport = ShannonEntropyGauntlet.Evaluate(det, "sha256-ctr-ctrl");
+        Assert.True(detReport.Verdict == EntropyVerdict.Pass, string.Join("; ", detReport.FailureReasons));
+        Assert.Empty(detReport.FailureReasons);
+
+        // Live OS CSPRNG check (2-draw guard eliminates irreducible ~0.4% alpha=0.001 tail flake).
+        EntropyAssessmentReport report = AssertLivePasses(
+            () => ShannonEntropyGauntlet.Evaluate(RandomNumberGenerator.GetBytes(131_072), "os-csprng-test"),
+            static r => r.Verdict == EntropyVerdict.Pass,
+            static r => $"{r.Verdict}: {string.Join("; ", r.FailureReasons)}");
 
         Assert.Equal(EntropyVerdict.Pass, report.Verdict);
         Assert.Empty(report.FailureReasons);
@@ -199,8 +249,14 @@ public sealed class EntropyTests
     [Fact]
     public void HybridSeeder_PassesGauntlet_AndSupportsThreadRaceMode()
     {
-        byte[] hybrid = HybridEntropySeeder.CreateSeed(131_072, out HybridEntropyAttestation attestation);
-        EntropyAssessmentReport report = ShannonEntropyGauntlet.Evaluate(hybrid, "hybrid-csprng-qpc");
+        (HybridEntropyAttestation attestation, EntropyAssessmentReport report) = AssertLivePasses(
+            () =>
+            {
+                byte[] hybrid = HybridEntropySeeder.CreateSeed(131_072, out HybridEntropyAttestation att);
+                return (att, ShannonEntropyGauntlet.Evaluate(hybrid, "hybrid-csprng-qpc"));
+            },
+            static pair => pair.Item2.Verdict == EntropyVerdict.Pass,
+            static pair => $"{pair.Item2.Verdict}: {string.Join("; ", pair.Item2.FailureReasons)}");
 
         Assert.Equal(EntropyVerdict.Pass, report.Verdict);
         Assert.Equal(131_072, attestation.RequestedBytes);
@@ -209,10 +265,17 @@ public sealed class EntropyTests
         Assert.Equal(8, attestation.ConditioningRatio);
         Assert.False(attestation.UsedThreadRaceJitter);
 
-        byte[] raceBuf = new byte[16_384];
-        HybridEntropyAttestation raceAttestation = HybridEntropySeeder.Fill(raceBuf, includeThreadRaceJitter: true);
+        (HybridEntropyAttestation raceAttestation, EntropyAssessmentReport raceReport) = AssertLivePasses(
+            () =>
+            {
+                byte[] raceBuf = new byte[65_536];
+                HybridEntropyAttestation raceAtt = HybridEntropySeeder.Fill(raceBuf, includeThreadRaceJitter: true);
+                return (raceAtt, ShannonEntropyGauntlet.Evaluate(raceBuf, "hybrid-race"));
+            },
+            static pair => pair.Item2.Verdict == EntropyVerdict.Pass,
+            static pair => $"{pair.Item2.Verdict}: {string.Join("; ", pair.Item2.FailureReasons)}");
         Assert.True(raceAttestation.UsedThreadRaceJitter);
-        Assert.Equal(EntropyVerdict.Pass, ShannonEntropyGauntlet.Evaluate(raceBuf, "hybrid-race").Verdict);
+        Assert.Equal(EntropyVerdict.Pass, raceReport.Verdict);
 
         // Verify empty destination no-op and ratio guard.
         HybridEntropyAttestation emptyAtt = HybridEntropySeeder.Fill(Span<byte>.Empty);
@@ -263,25 +326,39 @@ public sealed class EntropyTests
         string tempDir = Directory.CreateTempSubdirectory("glacier_shield_entropy_").FullName;
         try
         {
-            // 1. OS CSPRNG text output
-            using (var stdout = new StringWriter())
-            using (var stderr = new StringWriter())
-            {
-                int code = await ShieldCliApp.RunAsync(["entropy", "--sample-os-csprng", "--format", "text"], stdout, stderr);
-                Assert.Equal(0, code);
-                string text = stdout.ToString();
-                Assert.Contains("Verdict:             PASS", text, StringComparison.Ordinal);
-                Assert.Contains(ShieldDeclarations.CodeChangeDateUtc, text, StringComparison.Ordinal);
-                Assert.Contains("READ-ONLY", text, StringComparison.OrdinalIgnoreCase);
-            }
+            // 1. OS CSPRNG text output (2-draw guard for alpha=0.001 tail across CI runs)
+            string osText = AssertLivePasses(
+                () =>
+                {
+                    using var stdout = new StringWriter();
+                    using var stderr = new StringWriter();
+                    int code = ShieldCliApp.RunAsync(["entropy", "--sample-os-csprng", "--bytes", "65536", "--format", "text"], stdout, stderr).GetAwaiter().GetResult();
+                    Assert.Equal(0, code);
+                    return stdout.ToString();
+                },
+                static t => t.Contains("Verdict:             PASS", StringComparison.Ordinal),
+                static t => t);
+            Assert.Contains(ShieldDeclarations.CodeChangeDateUtc, osText, StringComparison.Ordinal);
+            Assert.Contains("READ-ONLY", osText, StringComparison.OrdinalIgnoreCase);
 
             // 2. Hybrid JSON output via source-gen ShieldJsonContext
-            using (var stdout = new StringWriter())
-            using (var stderr = new StringWriter())
+            string hybridJson = AssertLivePasses(
+                () =>
+                {
+                    using var stdout = new StringWriter();
+                    using var stderr = new StringWriter();
+                    int code = ShieldCliApp.RunAsync(["entropy", "--sample-hybrid", "--bytes", "65536", "--format", "json"], stdout, stderr).GetAwaiter().GetResult();
+                    Assert.Equal(0, code);
+                    return stdout.ToString();
+                },
+                static j =>
+                {
+                    using var doc = JsonDocument.Parse(j);
+                    return doc.RootElement.GetProperty("report").GetProperty("Verdict").GetString() == "Pass";
+                },
+                static j => j);
+            using (var doc = JsonDocument.Parse(hybridJson))
             {
-                int code = await ShieldCliApp.RunAsync(["entropy", "--sample-hybrid", "--bytes", "16384", "--format", "json"], stdout, stderr);
-                Assert.Equal(0, code);
-                using var doc = JsonDocument.Parse(stdout.ToString());
                 Assert.Equal("glacier-shield-report/1.0", doc.RootElement.GetProperty("schema").GetString());
                 Assert.Equal("entropy", doc.RootElement.GetProperty("reportType").GetString());
                 Assert.True(doc.RootElement.GetProperty("declarations").GetProperty("readOnly").GetBoolean());
@@ -362,11 +439,17 @@ public sealed class EntropyTests
         Assert.Null(fast.GauntletReport);
         Assert.Empty(fast.FailureReasons);
 
-        // Fail-closed helper succeeds cleanly on healthy host
-        EntropyStartupSelfTestResult asserted = EntropyStartupSelfTest.AssertHealthy(sampleBytes: 16_384, runFullGauntlet: true);
+        // Fail-closed helper succeeds cleanly on healthy host (2-draw guard for full-gauntlet alpha=0.001 tail)
+        EntropyStartupSelfTestResult asserted = AssertLivePasses(
+            () => EntropyStartupSelfTest.Run(sampleBytes: 65_536, runFullGauntlet: true),
+            static r => r.Passed,
+            static r => string.Join("; ", r.FailureReasons));
         Assert.True(asserted.Passed);
         Assert.NotNull(asserted.GauntletReport);
         Assert.Equal(EntropyVerdict.Pass, asserted.GauntletReport!.Verdict);
+
+        // Also exercise AssertHealthy API directly (fast SP 800-90B + block-distinctness mode)
+        Assert.True(EntropyStartupSelfTest.AssertHealthy().Passed);
 
         // Negative control 1: stuck-zero OS stream
         byte[] zeros = new byte[1024];
@@ -411,15 +494,21 @@ public sealed class EntropyTests
             Assert.Contains("READ-ONLY", text, StringComparison.OrdinalIgnoreCase);
         }
 
-        using (var stdout = new StringWriter())
-        using (var stderr = new StringWriter())
+        string selfTestJson = AssertLivePasses(
+            () =>
+            {
+                using var stdout = new StringWriter();
+                using var stderr = new StringWriter();
+                int code = ShieldCliApp.RunAsync(
+                    ["entropy", "--self-test", "--full-gauntlet", "--bytes", "65536", "--format", "json"],
+                    stdout,
+                    stderr).GetAwaiter().GetResult();
+                return (code, stdout.ToString());
+            },
+            static r => r.code == 0,
+            static r => $"exit={r.code} out={r.Item2}").Item2;
+        using (var doc = JsonDocument.Parse(selfTestJson))
         {
-            int code = await ShieldCliApp.RunAsync(
-                ["entropy", "--self-test", "--full-gauntlet", "--bytes", "16384", "--format", "json"],
-                stdout,
-                stderr);
-            Assert.Equal(0, code);
-            using var doc = JsonDocument.Parse(stdout.ToString());
             Assert.Equal("glacier-shield-report/1.0", doc.RootElement.GetProperty("schema").GetString());
             Assert.Equal("entropy-self-test", doc.RootElement.GetProperty("reportType").GetString());
             Assert.True(doc.RootElement.GetProperty("report").GetProperty("Passed").GetBoolean());
