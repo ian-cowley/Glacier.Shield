@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Shield.Core.Compliance;
+using Glacier.Shield.Core.Entropy;
 using Glacier.Shield.Core.Models;
 using Glacier.Shield.Core.Probing;
 using Glacier.Shield.Core.Recommendations;
@@ -79,6 +80,11 @@ public static class ShieldCliApp
         if (cmd.Equals("recommend", StringComparison.OrdinalIgnoreCase))
         {
             return RunRecommend(PreprocessArgs(args.AsSpan(1)), stdout, stderr);
+        }
+
+        if (cmd.Equals("entropy", StringComparison.OrdinalIgnoreCase))
+        {
+            return RunEntropy(PreprocessArgs(args.AsSpan(1)), stdout, stderr);
         }
 
         WriteErrorWithDeclarations(stderr, $"Unknown command '{cmd}'. Run 'glacier-pqc --help' for usage.");
@@ -781,6 +787,285 @@ public static class ShieldCliApp
         }
     }
 
+    private static int RunEntropy(ReadOnlySpan<CliToken> args, TextWriter stdout, TextWriter stderr)
+    {
+        const int DefaultSampleBytes = 131_072;
+        const int MaxSampleBytes = 16 * 1024 * 1024;
+
+        string? filePath = null;
+        bool sampleOs = false;
+        bool sampleHybrid = false;
+        bool selfTest = false;
+        bool fullGauntlet = false;
+        bool threadRaceJitter = false;
+        bool failOnEntropyFail = false;
+        bool bytesSpecified = false;
+        int sampleBytes = DefaultSampleBytes;
+        double assumedMinEntropy = 6.0;
+        ReportFormat format = ReportFormat.Text;
+        string? outPath = null;
+        bool overwriteReport = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            CliToken token = args[i];
+            string arg = token.Value;
+            if (!token.IsLiteral && (arg.Equals("--help", StringComparison.OrdinalIgnoreCase) || arg.Equals("-h", StringComparison.OrdinalIgnoreCase)))
+            {
+                WriteHelp(stdout);
+                return 0;
+            }
+            if (!token.IsLiteral && arg.Equals("--file", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TryReadNextValue(args, ref i, "--file", out filePath, out string? err))
+                {
+                    WriteErrorWithDeclarations(stderr, err!);
+                    return 2;
+                }
+            }
+            else if (!token.IsLiteral && arg.Equals("--sample-os-csprng", StringComparison.OrdinalIgnoreCase))
+            {
+                sampleOs = true;
+            }
+            else if (!token.IsLiteral && arg.Equals("--sample-hybrid", StringComparison.OrdinalIgnoreCase))
+            {
+                sampleHybrid = true;
+            }
+            else if (!token.IsLiteral && arg.Equals("--self-test", StringComparison.OrdinalIgnoreCase))
+            {
+                selfTest = true;
+            }
+            else if (!token.IsLiteral && arg.Equals("--full-gauntlet", StringComparison.OrdinalIgnoreCase))
+            {
+                fullGauntlet = true;
+            }
+            else if (!token.IsLiteral && arg.Equals("--thread-race-jitter", StringComparison.OrdinalIgnoreCase))
+            {
+                threadRaceJitter = true;
+            }
+            else if (!token.IsLiteral && arg.Equals("--fail-on-entropy-fail", StringComparison.OrdinalIgnoreCase))
+            {
+                failOnEntropyFail = true;
+            }
+            else if (!token.IsLiteral && arg.Equals("--bytes", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TryReadNextInt(args, ref i, "--bytes", out sampleBytes, out string? err))
+                {
+                    WriteErrorWithDeclarations(stderr, err!);
+                    return 2;
+                }
+                bytesSpecified = true;
+            }
+            else if (!token.IsLiteral && arg.Equals("--assumed-min-entropy", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TryReadNextValue(args, ref i, "--assumed-min-entropy", out string? rawH, out string? err))
+                {
+                    WriteErrorWithDeclarations(stderr, err!);
+                    return 2;
+                }
+                if (!double.TryParse(rawH, NumberStyles.Float, CultureInfo.InvariantCulture, out assumedMinEntropy) ||
+                    assumedMinEntropy <= 0.0 || assumedMinEntropy > 8.0 || double.IsNaN(assumedMinEntropy))
+                {
+                    WriteErrorWithDeclarations(stderr, $"Option '--assumed-min-entropy' expects a value in (0, 8] (got '{rawH}').");
+                    return 2;
+                }
+            }
+            else if (!token.IsLiteral && (arg.Equals("--format", StringComparison.OrdinalIgnoreCase) || arg.Equals("-f", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (!TryReadNextValue(args, ref i, "--format", out string? val, out string? err) ||
+                    !TryParseFormat(val!, out format, out err))
+                {
+                    WriteErrorWithDeclarations(stderr, err!);
+                    return 2;
+                }
+                if (format is not (ReportFormat.Text or ReportFormat.Markdown or ReportFormat.Json))
+                {
+                    WriteErrorWithDeclarations(stderr, $"Unsupported format '{val}' for 'entropy'. Expected: text, markdown, or json.");
+                    return 2;
+                }
+            }
+            else if (!token.IsLiteral && (arg.Equals("--out", StringComparison.OrdinalIgnoreCase) || arg.Equals("-o", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (!TryReadNextValue(args, ref i, "--out", out outPath, out string? err))
+                {
+                    WriteErrorWithDeclarations(stderr, err!);
+                    return 2;
+                }
+            }
+            else if (!token.IsLiteral && arg.Equals("--overwrite-report", StringComparison.OrdinalIgnoreCase))
+            {
+                overwriteReport = true;
+            }
+            else
+            {
+                WriteErrorWithDeclarations(stderr, $"Unknown argument '{arg}' for 'entropy'.");
+                return 2;
+            }
+        }
+
+        int modeCount = (filePath != null ? 1 : 0) + (sampleOs ? 1 : 0) + (sampleHybrid ? 1 : 0) + (selfTest ? 1 : 0);
+        if (modeCount != 1)
+        {
+            WriteErrorWithDeclarations(stderr, "The 'entropy' command requires exactly one of '--file <path>', '--sample-os-csprng', '--sample-hybrid', or '--self-test'.");
+            return 2;
+        }
+
+        if (selfTest)
+        {
+            int selfTestBytes = bytesSpecified ? sampleBytes : (fullGauntlet ? 16_384 : EntropyStartupSelfTest.DefaultSampleBytes);
+            if (selfTestBytes < EntropyStartupSelfTest.MinSampleBytes || selfTestBytes > EntropyStartupSelfTest.MaxSampleBytes)
+            {
+                WriteErrorWithDeclarations(stderr, $"Option '--bytes' for '--self-test' must be between {EntropyStartupSelfTest.MinSampleBytes} and {EntropyStartupSelfTest.MaxSampleBytes} (got {selfTestBytes}).");
+                return 2;
+            }
+            if (format == ReportFormat.Markdown)
+            {
+                WriteErrorWithDeclarations(stderr, "Unsupported format 'markdown' for '--self-test'. Expected: text or json.");
+                return 2;
+            }
+
+            try
+            {
+                EntropyStartupSelfTestResult selfTestResult = EntropyStartupSelfTest.Run(
+                    selfTestBytes,
+                    threadRaceJitter,
+                    assumedMinEntropy,
+                    fullGauntlet);
+                string rendered = ShieldReportFormatter.FormatEntropySelfTestReport(selfTestResult, format);
+                if (!string.IsNullOrEmpty(outPath))
+                {
+                    string writtenPath = SafeReportWriter.WriteReport(outPath, rendered, scannedTargets: null, overwriteReport);
+                    stdout.WriteLine(ShieldDeclarations.GetBannerText());
+                    stdout.WriteLine($"Entropy self-test report written (strictly read-only): {writtenPath}");
+                }
+                else
+                {
+                    stdout.WriteLine(rendered);
+                }
+                return selfTestResult.Passed ? 0 : 1;
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or SecurityException or InvalidOperationException)
+            {
+                WriteErrorWithDeclarations(stderr, ex.Message);
+                return 2;
+            }
+        }
+
+        if (sampleBytes < ShannonEntropyGauntlet.MinimumSampleBytes || sampleBytes > MaxSampleBytes)
+        {
+            WriteErrorWithDeclarations(stderr, $"Option '--bytes' must be between {ShannonEntropyGauntlet.MinimumSampleBytes} and {MaxSampleBytes} (got {sampleBytes}).");
+            return 2;
+        }
+
+        byte[]? buffer = null;
+        try
+        {
+            string sourceLabel;
+            HybridEntropyAttestation? attestation = null;
+            IReadOnlyCollection<string>? scannedTargets = null;
+
+            if (filePath != null)
+            {
+                FileAttributes attrs = File.GetAttributes(filePath);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    WriteErrorWithDeclarations(stderr, $"Refusing to read symlink/reparse point '{filePath}'.");
+                    return 2;
+                }
+                if ((attrs & FileAttributes.Directory) != 0 || (attrs & FileAttributes.Device) != 0)
+                {
+                    WriteErrorWithDeclarations(stderr, $"Target '{filePath}' is not a regular file.");
+                    return 2;
+                }
+
+                using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                int toRead = (int)Math.Min(fs.Length, sampleBytes);
+                if (toRead < ShannonEntropyGauntlet.MinimumSampleBytes)
+                {
+                    WriteErrorWithDeclarations(stderr, $"File '{filePath}' has only {toRead} bytes; at least {ShannonEntropyGauntlet.MinimumSampleBytes} bytes are required.");
+                    return 2;
+                }
+
+                buffer = new byte[toRead];
+                int offset = 0;
+                while (offset < toRead)
+                {
+                    int read = fs.Read(buffer, offset, toRead - offset);
+                    if (read == 0) break;
+                    offset += read;
+                }
+
+                if (offset < ShannonEntropyGauntlet.MinimumSampleBytes)
+                {
+                    WriteErrorWithDeclarations(stderr, $"File '{filePath}' yielded only {offset} bytes; at least {ShannonEntropyGauntlet.MinimumSampleBytes} bytes are required.");
+                    return 2;
+                }
+
+                sourceLabel = Path.GetFileName(filePath);
+                scannedTargets = [filePath];
+                EntropyAssessmentReport fileReport = ShannonEntropyGauntlet.Evaluate(buffer.AsSpan(0, offset), sourceLabel, assumedMinEntropy);
+                return EmitEntropyReport(fileReport, null, format, outPath, scannedTargets, overwriteReport, failOnEntropyFail, stdout);
+            }
+
+            buffer = new byte[sampleBytes];
+            if (sampleOs)
+            {
+                System.Security.Cryptography.RandomNumberGenerator.Fill(buffer);
+                sourceLabel = "os-csprng";
+            }
+            else
+            {
+                attestation = HybridEntropySeeder.Fill(buffer, includeThreadRaceJitter: threadRaceJitter);
+                sourceLabel = threadRaceJitter ? "hybrid-csprng-qpc-race" : "hybrid-csprng-qpc";
+            }
+
+            EntropyAssessmentReport report = ShannonEntropyGauntlet.Evaluate(buffer, sourceLabel, assumedMinEntropy);
+            return EmitEntropyReport(report, attestation, format, outPath, scannedTargets: null, overwriteReport, failOnEntropyFail, stdout);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or SecurityException or InvalidOperationException)
+        {
+            WriteErrorWithDeclarations(stderr, ex.Message);
+            return 2;
+        }
+        finally
+        {
+            if (buffer != null)
+            {
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(buffer);
+            }
+        }
+    }
+
+    private static int EmitEntropyReport(
+        EntropyAssessmentReport report,
+        HybridEntropyAttestation? attestation,
+        ReportFormat format,
+        string? outPath,
+        IReadOnlyCollection<string>? scannedTargets,
+        bool overwriteReport,
+        bool failOnEntropyFail,
+        TextWriter stdout)
+    {
+        string rendered = ShieldReportFormatter.FormatEntropyReport(report, format, attestation);
+        if (!string.IsNullOrEmpty(outPath))
+        {
+            string writtenPath = SafeReportWriter.WriteReport(outPath, rendered, scannedTargets, overwriteReport);
+            stdout.WriteLine(ShieldDeclarations.GetBannerText());
+            stdout.WriteLine($"Entropy report written (strictly read-only): {writtenPath}");
+        }
+        else
+        {
+            stdout.WriteLine(rendered);
+        }
+
+        if (failOnEntropyFail && report.Verdict != EntropyVerdict.Pass)
+        {
+            return 1;
+        }
+
+        return 0;
+    }
+
     private static void WriteHelp(TextWriter stdout)
     {
         var sb = new StringBuilder();
@@ -795,6 +1080,8 @@ public static class ShieldCliApp
         sb.AppendLine("                     [--check-tls12-fallback] [--timeout-ms <ms> | --timeout <s>] [--format text|markdown|html|json|cbom|sarif]");
         sb.AppendLine("                     [--out <file>] [--overwrite-report] [--fail-on none|p2|p1|p0] [--max-file-bytes <n>] [--max-depth <n>] [--max-files <n>] [--follow-symlinks] [--skip-dirs <a,b>]");
         sb.AppendLine("  glacier-pqc recommend [--stack all|openssh|nginx|caddy|haproxy|dotnet|glacier-codec] [--format text|markdown|html|json|cbom|sarif] [--out <file>] [--overwrite-report]");
+        sb.AppendLine("  glacier-pqc entropy (--file <path> | --sample-os-csprng | --sample-hybrid | --self-test) [--bytes <n>] [--assumed-min-entropy <h>]");
+        sb.AppendLine("                      [--thread-race-jitter] [--full-gauntlet] [--format text|markdown|json] [--out <file>] [--overwrite-report] [--fail-on-entropy-fail]");
         sb.AppendLine("  glacier-pqc disclaimer");
         sb.AppendLine("  glacier-pqc version");
         sb.AppendLine();
