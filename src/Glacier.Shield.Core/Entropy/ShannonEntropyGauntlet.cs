@@ -164,11 +164,12 @@ public static class ShannonEntropyGauntlet
             assumedMinEntropyBitsPerByte,
             healthAlpha);
 
-        // Classification thresholds matching PROJECT SHANNON, with Miller-Madow finite-sample
-        // adjustment below 64 KiB so healthy smaller samples are not falsely rejected.
-        double hInfMin = Math.Min(8.0, -Math.Log2((expected + 4.2 * Math.Sqrt(expected)) / nBytes));
+        // Classification thresholds matching PROJECT SHANNON, with Bonferroni + Cornish-Fisher
+        // correction for H_inf (FWER <= 0.001 across 256 bins), Miller-Madow finite-sample floor
+        // for H1 below 64 KiB, and 5-sigma scale-aware autocorrelation bound across 16 lags.
+        double hInfMin = ComputeMinEntropyFloor(nBytes);
         double h1Min = ComputeShannonFloor(nBytes);
-        double acLimit = Math.Max(0.02, 4.0 / Math.Sqrt(nBytes));
+        double acLimit = Math.Max(0.02, 5.0 / Math.Sqrt(nBytes));
 
         var failures = new List<string>();
         if (h1 < h1Min) failures.Add($"H1={h1:F4} < {h1Min:F4} bits/byte");
@@ -219,6 +220,18 @@ public static class ShannonEntropyGauntlet
             Sp80090BHealth: health,
             Verdict: verdict,
             FailureReasons: failures);
+    }
+
+    private static double ComputeMinEntropyFloor(int nBytes)
+    {
+        // Family-wise error rate <= 0.001 across 256 byte bins: Phi^-1(1 - 0.001 / 256) ≈ 4.616.
+        // Cornish-Fisher skewness term ((z^2 - 1) / 3) corrects the right-skewed Binomial/Poisson
+        // upper tail at smaller sample sizes (e.g., 16-32 KiB) without weakening bias detection.
+        const double z = 4.616;
+        double mu = nBytes / 256.0;
+        double variance = mu * (1.0 - (1.0 / 256.0));
+        double upperCount = mu + z * Math.Sqrt(variance) + (z * z - 1.0) / 3.0;
+        return Math.Max(0.0, Math.Min(8.0, -Math.Log2(upperCount / nBytes)));
     }
 
     private static double ComputeShannonFloor(int nBytes)
