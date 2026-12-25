@@ -343,4 +343,90 @@ public sealed class EntropyTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void StartupSelfTest_PassesHealthyHost_AndDetectsNegativeControls()
+    {
+        // Fast default boot-time self-test (1 KiB SP 800-90B + block distinctness)
+        EntropyStartupSelfTestResult fast = EntropyStartupSelfTest.Run();
+        Assert.True(fast.Passed);
+        Assert.True(fast.OsHealthPassed);
+        Assert.True(fast.OsDistinctBlocks);
+        Assert.True(fast.HybridHealthPassed);
+        Assert.True(fast.HybridDistinctFromOs);
+        Assert.Null(fast.GauntletReport);
+        Assert.Empty(fast.FailureReasons);
+
+        // Fail-closed helper succeeds cleanly on healthy host
+        EntropyStartupSelfTestResult asserted = EntropyStartupSelfTest.AssertHealthy(sampleBytes: 16_384, runFullGauntlet: true);
+        Assert.True(asserted.Passed);
+        Assert.NotNull(asserted.GauntletReport);
+        Assert.Equal(EntropyVerdict.Pass, asserted.GauntletReport!.Verdict);
+
+        // Negative control 1: stuck-zero OS stream
+        byte[] zeros = new byte[1024];
+        byte[] good = RandomNumberGenerator.GetBytes(1024);
+        EntropyStartupSelfTestResult stuckOs = EntropyStartupSelfTest.EvaluateStreams(zeros, good);
+        Assert.False(stuckOs.Passed);
+        Assert.False(stuckOs.OsHealthPassed);
+        Assert.False(stuckOs.OsDistinctBlocks);
+        Assert.Contains(stuckOs.FailureReasons, static r => r.Contains("OS SP800-90B", StringComparison.Ordinal));
+
+        // Negative control 2: identical OS & hybrid streams
+        EntropyStartupSelfTestResult identical = EntropyStartupSelfTest.EvaluateStreams(good, good);
+        Assert.False(identical.Passed);
+        Assert.False(identical.HybridDistinctFromOs);
+
+        // Negative control 3: IBM RANDU hybrid stream with full gauntlet
+        byte[] osLarge = RandomNumberGenerator.GetBytes(16_384);
+        byte[] randuLarge = GenerateRanduBytes(16_384);
+        EntropyStartupSelfTestResult randuRes = EntropyStartupSelfTest.EvaluateStreams(osLarge, randuLarge, runFullGauntlet: true);
+        Assert.False(randuRes.Passed);
+        Assert.NotNull(randuRes.GauntletReport);
+        Assert.Equal(EntropyVerdict.Fail, randuRes.GauntletReport!.Verdict);
+
+        // Input guards & AOT JSON serialization
+        Assert.Throws<ArgumentOutOfRangeException>(() => EntropyStartupSelfTest.Run(sampleBytes: 128));
+        Assert.Throws<ArgumentOutOfRangeException>(() => EntropyStartupSelfTest.Run(assumedMinEntropyBitsPerByte: 9.0));
+        string json = JsonSerializer.Serialize(asserted, ShieldJsonContext.Default.EntropyStartupSelfTestResult);
+        Assert.Contains("\"Passed\": true", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Cli_EntropySelfTest_CoversTextJsonAndValidationGuards()
+    {
+        using (var stdout = new StringWriter())
+        using (var stderr = new StringWriter())
+        {
+            int code = await ShieldCliApp.RunAsync(["entropy", "--self-test", "--format", "text"], stdout, stderr);
+            Assert.Equal(0, code);
+            string text = stdout.ToString();
+            Assert.Contains("Status:              PASS", text, StringComparison.Ordinal);
+            Assert.Contains(ShieldDeclarations.CodeChangeDateUtc, text, StringComparison.Ordinal);
+            Assert.Contains("READ-ONLY", text, StringComparison.OrdinalIgnoreCase);
+        }
+
+        using (var stdout = new StringWriter())
+        using (var stderr = new StringWriter())
+        {
+            int code = await ShieldCliApp.RunAsync(
+                ["entropy", "--self-test", "--full-gauntlet", "--bytes", "16384", "--format", "json"],
+                stdout,
+                stderr);
+            Assert.Equal(0, code);
+            using var doc = JsonDocument.Parse(stdout.ToString());
+            Assert.Equal("glacier-shield-report/1.0", doc.RootElement.GetProperty("schema").GetString());
+            Assert.Equal("entropy-self-test", doc.RootElement.GetProperty("reportType").GetString());
+            Assert.True(doc.RootElement.GetProperty("report").GetProperty("Passed").GetBoolean());
+            Assert.Equal("Pass", doc.RootElement.GetProperty("report").GetProperty("GauntletReport").GetProperty("Verdict").GetString());
+        }
+
+        using (var stdout = new StringWriter())
+        using (var stderr = new StringWriter())
+        {
+            Assert.Equal(2, await ShieldCliApp.RunAsync(["entropy", "--self-test", "--sample-os-csprng"], stdout, stderr));
+            Assert.Equal(2, await ShieldCliApp.RunAsync(["entropy", "--self-test", "--bytes", "128"], stdout, stderr));
+            Assert.Equal(2, await ShieldCliApp.RunAsync(["entropy", "--self-test", "--format", "markdown"], stdout, stderr));
+        }
+    }
 }

@@ -141,6 +141,42 @@ public static class ShieldReportFormatter
         return WrapJsonWithDeclarations("entropy", payload);
     }
 
+    public static string FormatEntropySelfTestReport(EntropyStartupSelfTestResult result, ReportFormat format)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+
+        if (format == ReportFormat.Json)
+        {
+            string payload = JsonSerializer.Serialize(result, ShieldJsonContext.Default.EntropyStartupSelfTestResult);
+            return WrapJsonWithDeclarations("entropy-self-test", payload);
+        }
+
+        var sb = new StringBuilder();
+        AppendTextTopReadOnlyBadge(sb);
+        sb.AppendLine();
+        sb.AppendLine("=== Glacier.Shield Entropy Startup Self-Test ===");
+        sb.AppendLine($"Status:              {(result.Passed ? "PASS" : "FAIL")}");
+        sb.AppendLine($"Sample Size:         {result.SampleBytes} bytes per stream");
+        sb.AppendLine($"Elapsed:             {result.ElapsedMs.ToString("F2", CultureInfo.InvariantCulture)} ms");
+        sb.AppendLine($"OS CSPRNG Health:    {(result.OsHealthPassed ? "PASS" : "FAIL")} (maxRun={result.OsMaxRunLength}, cutoff={result.RepetitionCutoff}, distinctBlocks={result.OsDistinctBlocks})");
+        sb.AppendLine($"Hybrid Seed Health:  {(result.HybridHealthPassed ? "PASS" : "FAIL")} (maxRun={result.HybridMaxRunLength}, cutoff={result.RepetitionCutoff}, distinctFromOs={result.HybridDistinctFromOs})");
+        if (result.GauntletReport != null)
+        {
+            sb.AppendLine($"Full Gauntlet:       {result.GauntletReport.Verdict.ToString().ToUpperInvariant()} (H1={result.GauntletReport.ShannonEntropyBitsPerByte.ToString("F4", CultureInfo.InvariantCulture)}, H_inf={result.GauntletReport.MinEntropyBitsPerByte.ToString("F4", CultureInfo.InvariantCulture)}, MarsagliaP={result.GauntletReport.MarsagliaKsPValue.ToString("E2", CultureInfo.InvariantCulture)})");
+        }
+        if (result.FailureReasons.Count > 0)
+        {
+            sb.AppendLine("Failure Reasons:");
+            foreach (string reason in result.FailureReasons)
+            {
+                sb.AppendLine($"  - {reason}");
+            }
+        }
+        sb.AppendLine();
+        AppendTextLegalFooter(sb, result.CheckedAtUtc);
+        return sb.ToString();
+    }
+
     private static string FormatEntropyText(EntropyAssessmentReport report, HybridEntropyAttestation? attestation)
     {
         var sb = new StringBuilder();

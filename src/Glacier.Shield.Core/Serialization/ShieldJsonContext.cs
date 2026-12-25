@@ -139,6 +139,7 @@ public sealed record SarifLog(
 [JsonSerializable(typeof(EntropyVerdict))]
 [JsonSerializable(typeof(Sp80090BHealthResult))]
 [JsonSerializable(typeof(EntropyAssessmentReport))]
+[JsonSerializable(typeof(EntropyStartupSelfTestResult))]
 [JsonSerializable(typeof(HybridEntropyAttestation))]
 [JsonSerializable(typeof(IReadOnlyList<double>))]
 public partial class ShieldJsonContext : JsonSerializerContext

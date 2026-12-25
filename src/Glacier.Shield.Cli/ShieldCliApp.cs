@@ -795,8 +795,11 @@ public static class ShieldCliApp
         string? filePath = null;
         bool sampleOs = false;
         bool sampleHybrid = false;
+        bool selfTest = false;
+        bool fullGauntlet = false;
         bool threadRaceJitter = false;
         bool failOnEntropyFail = false;
+        bool bytesSpecified = false;
         int sampleBytes = DefaultSampleBytes;
         double assumedMinEntropy = 6.0;
         ReportFormat format = ReportFormat.Text;
@@ -828,6 +831,14 @@ public static class ShieldCliApp
             {
                 sampleHybrid = true;
             }
+            else if (!token.IsLiteral && arg.Equals("--self-test", StringComparison.OrdinalIgnoreCase))
+            {
+                selfTest = true;
+            }
+            else if (!token.IsLiteral && arg.Equals("--full-gauntlet", StringComparison.OrdinalIgnoreCase))
+            {
+                fullGauntlet = true;
+            }
             else if (!token.IsLiteral && arg.Equals("--thread-race-jitter", StringComparison.OrdinalIgnoreCase))
             {
                 threadRaceJitter = true;
@@ -843,6 +854,7 @@ public static class ShieldCliApp
                     WriteErrorWithDeclarations(stderr, err!);
                     return 2;
                 }
+                bytesSpecified = true;
             }
             else if (!token.IsLiteral && arg.Equals("--assumed-min-entropy", StringComparison.OrdinalIgnoreCase))
             {
@@ -891,11 +903,52 @@ public static class ShieldCliApp
             }
         }
 
-        int modeCount = (filePath != null ? 1 : 0) + (sampleOs ? 1 : 0) + (sampleHybrid ? 1 : 0);
+        int modeCount = (filePath != null ? 1 : 0) + (sampleOs ? 1 : 0) + (sampleHybrid ? 1 : 0) + (selfTest ? 1 : 0);
         if (modeCount != 1)
         {
-            WriteErrorWithDeclarations(stderr, "The 'entropy' command requires exactly one of '--file <path>', '--sample-os-csprng', or '--sample-hybrid'.");
+            WriteErrorWithDeclarations(stderr, "The 'entropy' command requires exactly one of '--file <path>', '--sample-os-csprng', '--sample-hybrid', or '--self-test'.");
             return 2;
+        }
+
+        if (selfTest)
+        {
+            int selfTestBytes = bytesSpecified ? sampleBytes : (fullGauntlet ? 16_384 : EntropyStartupSelfTest.DefaultSampleBytes);
+            if (selfTestBytes < EntropyStartupSelfTest.MinSampleBytes || selfTestBytes > EntropyStartupSelfTest.MaxSampleBytes)
+            {
+                WriteErrorWithDeclarations(stderr, $"Option '--bytes' for '--self-test' must be between {EntropyStartupSelfTest.MinSampleBytes} and {EntropyStartupSelfTest.MaxSampleBytes} (got {selfTestBytes}).");
+                return 2;
+            }
+            if (format == ReportFormat.Markdown)
+            {
+                WriteErrorWithDeclarations(stderr, "Unsupported format 'markdown' for '--self-test'. Expected: text or json.");
+                return 2;
+            }
+
+            try
+            {
+                EntropyStartupSelfTestResult selfTestResult = EntropyStartupSelfTest.Run(
+                    selfTestBytes,
+                    threadRaceJitter,
+                    assumedMinEntropy,
+                    fullGauntlet);
+                string rendered = ShieldReportFormatter.FormatEntropySelfTestReport(selfTestResult, format);
+                if (!string.IsNullOrEmpty(outPath))
+                {
+                    string writtenPath = SafeReportWriter.WriteReport(outPath, rendered, scannedTargets: null, overwriteReport);
+                    stdout.WriteLine(ShieldDeclarations.GetBannerText());
+                    stdout.WriteLine($"Entropy self-test report written (strictly read-only): {writtenPath}");
+                }
+                else
+                {
+                    stdout.WriteLine(rendered);
+                }
+                return selfTestResult.Passed ? 0 : 1;
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or SecurityException or InvalidOperationException)
+            {
+                WriteErrorWithDeclarations(stderr, ex.Message);
+                return 2;
+            }
         }
 
         if (sampleBytes < ShannonEntropyGauntlet.MinimumSampleBytes || sampleBytes > MaxSampleBytes)
@@ -1027,8 +1080,8 @@ public static class ShieldCliApp
         sb.AppendLine("                     [--check-tls12-fallback] [--timeout-ms <ms> | --timeout <s>] [--format text|markdown|html|json|cbom|sarif]");
         sb.AppendLine("                     [--out <file>] [--overwrite-report] [--fail-on none|p2|p1|p0] [--max-file-bytes <n>] [--max-depth <n>] [--max-files <n>] [--follow-symlinks] [--skip-dirs <a,b>]");
         sb.AppendLine("  glacier-pqc recommend [--stack all|openssh|nginx|caddy|haproxy|dotnet|glacier-codec] [--format text|markdown|html|json|cbom|sarif] [--out <file>] [--overwrite-report]");
-        sb.AppendLine("  glacier-pqc entropy (--file <path> | --sample-os-csprng | --sample-hybrid) [--bytes <n>] [--assumed-min-entropy <h>]");
-        sb.AppendLine("                      [--thread-race-jitter] [--format text|markdown|json] [--out <file>] [--overwrite-report] [--fail-on-entropy-fail]");
+        sb.AppendLine("  glacier-pqc entropy (--file <path> | --sample-os-csprng | --sample-hybrid | --self-test) [--bytes <n>] [--assumed-min-entropy <h>]");
+        sb.AppendLine("                      [--thread-race-jitter] [--full-gauntlet] [--format text|markdown|json] [--out <file>] [--overwrite-report] [--fail-on-entropy-fail]");
         sb.AppendLine("  glacier-pqc disclaimer");
         sb.AppendLine("  glacier-pqc version");
         sb.AppendLine();
