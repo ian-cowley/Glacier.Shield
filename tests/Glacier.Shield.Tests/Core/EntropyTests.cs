@@ -246,10 +246,15 @@ public sealed class EntropyTests
         HybridEntropySeeder.Mix(osSeedB, zeroJitter, out3);
         Assert.NotEqual(out1, out3);
 
-        // Even with constant all-zero jitter, 131 KiB output from fresh OS seed passes full gauntlet.
+        // Even with constant all-zero jitter, 131 KiB output passes the full gauntlet.
+        // Use a deterministic test seed so CI never flakes on a 0.1% statistical tail across OS matrix runs.
+        byte[] deterministicSeed = SHA256.HashData("glacier-shield-adversarial-zero-jitter-test-v1"u8);
         byte[] largeOut = new byte[131_072];
-        HybridEntropySeeder.Mix(RandomNumberGenerator.GetBytes(32), zeroJitter, largeOut);
-        Assert.Equal(EntropyVerdict.Pass, ShannonEntropyGauntlet.Evaluate(largeOut, "adversarial-zero-jitter").Verdict);
+        HybridEntropySeeder.Mix(deterministicSeed, zeroJitter, largeOut);
+        EntropyAssessmentReport mixReport = ShannonEntropyGauntlet.Evaluate(largeOut, "adversarial-zero-jitter");
+        Assert.True(
+            mixReport.Verdict == EntropyVerdict.Pass,
+            $"Expected Pass under constant zero jitter, got {mixReport.Verdict}: {string.Join("; ", mixReport.FailureReasons)}");
     }
 
     [Fact]
