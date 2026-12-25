@@ -9,6 +9,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Glacier.Shield.Core.Compliance;
+using Glacier.Shield.Core.Entropy;
 using Glacier.Shield.Core.Models;
 using Glacier.Shield.Core.Recommendations;
 using Glacier.Shield.Core.Serialization;
@@ -117,6 +118,106 @@ public static class ShieldReportFormatter
             ReportFormat.Markdown => FormatConsolidatedMarkdown(report),
             _ => FormatConsolidatedText(report)
         };
+    }
+
+    public static string FormatEntropyReport(
+        EntropyAssessmentReport report,
+        ReportFormat format,
+        HybridEntropyAttestation? attestation = null)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        return format switch
+        {
+            ReportFormat.Json => FormatEntropyJson(report),
+            ReportFormat.Markdown => FormatEntropyMarkdown(report, attestation),
+            _ => FormatEntropyText(report, attestation)
+        };
+    }
+
+    private static string FormatEntropyJson(EntropyAssessmentReport report)
+    {
+        string payload = JsonSerializer.Serialize(report, ShieldJsonContext.Default.EntropyAssessmentReport);
+        return WrapJsonWithDeclarations("entropy", payload);
+    }
+
+    private static string FormatEntropyText(EntropyAssessmentReport report, HybridEntropyAttestation? attestation)
+    {
+        var sb = new StringBuilder();
+        AppendTextTopReadOnlyBadge(sb);
+        sb.AppendLine();
+        sb.AppendLine("=== Glacier.Shield Entropy Health Gauntlet ===");
+        sb.AppendLine($"Source:              {ShieldDeclarations.SanitizeUntrustedSingleLine(report.SourceLabel, 160)}");
+        sb.AppendLine($"Verdict:             {report.Verdict.ToString().ToUpperInvariant()}");
+        sb.AppendLine($"Sample Size:         {report.SampleBytes} bytes ({report.SampleBits} bits)");
+        sb.AppendLine($"Shannon H1:          {report.ShannonEntropyBitsPerByte.ToString("F5", CultureInfo.InvariantCulture)} bits/byte");
+        sb.AppendLine($"Min-Entropy H_inf:   {report.MinEntropyBitsPerByte.ToString("F5", CultureInfo.InvariantCulture)} bits/byte");
+        sb.AppendLine($"Monobit Test:        ones={report.OnesFraction.ToString("F6", CultureInfo.InvariantCulture)} p={report.MonobitPValue.ToString("E3", CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Byte Chi-Square:     stat={report.ByteChiSquareStat.ToString("F2", CultureInfo.InvariantCulture)} df=255 p={report.ByteChiSquarePValue.ToString("E3", CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Runs Test (SP800-22): p={report.RunsPValue.ToString("E3", CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Max |Autocorr| (1-16): {report.MaxAbsAutocorrelation.ToString("F5", CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"ZLib Ratio:          {report.CompressionRatio.ToString("F5", CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"Marsaglia (9,-6,1):  triplets={report.MarsagliaTripletsEvaluated} zeroFrac={report.MarsagliaModZeroFraction.ToString("F6", CultureInfo.InvariantCulture)} ks={report.MarsagliaKsStat.ToString("F5", CultureInfo.InvariantCulture)} p={report.MarsagliaKsPValue.ToString("E3", CultureInfo.InvariantCulture)} emptyBins={report.MarsagliaEmptyBinFraction.ToString("F4", CultureInfo.InvariantCulture)}");
+        Sp80090BHealthResult h = report.Sp80090BHealth;
+        sb.AppendLine($"SP 800-90B RCT:      {(h.RepetitionCountPassed ? "PASS" : "FAIL")} (maxRun={h.MaxRunLength}, cutoff={h.RepetitionCutoff})");
+        sb.AppendLine($"SP 800-90B APT:      {(h.AdaptiveProportionPassed ? "PASS" : "FAIL")} (maxWindow={h.MaxWindowCount}, cutoff={h.AdaptiveCutoff}, W={h.WindowSize})");
+        if (report.MinEntropyBitsPerByte > 0.0)
+        {
+            sb.AppendLine($"LHL Input (256b+64b): {report.RequiredRawBytesForSecurityTarget(256.0, 64.0)} raw bytes required");
+        }
+        if (attestation != null)
+        {
+            sb.AppendLine($"Hybrid Seeder:       osSeed={attestation.OsCsprngSeedBytes}B jitterRaw={attestation.RawJitterBytesHarvested}B ({attestation.ConditioningRatio}:1) threadRace={attestation.UsedThreadRaceJitter} jitterHealth={(attestation.JitterHealthPassed ? "PASS" : "WARN")} elapsed={attestation.ElapsedMs.ToString("F2", CultureInfo.InvariantCulture)}ms");
+        }
+        if (report.FailureReasons.Count > 0)
+        {
+            sb.AppendLine("Failed Checks:");
+            foreach (string reason in report.FailureReasons)
+            {
+                sb.AppendLine($"  - {reason}");
+            }
+        }
+        sb.AppendLine();
+        AppendTextLegalFooter(sb, report.EvaluatedAtUtc);
+        return sb.ToString();
+    }
+
+    private static string FormatEntropyMarkdown(EntropyAssessmentReport report, HybridEntropyAttestation? attestation)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"# Glacier.Shield Entropy Health Gauntlet — `{ShieldDeclarations.SanitizeUntrustedSingleLine(report.SourceLabel, 120)}`");
+        sb.AppendLine();
+        sb.AppendLine($"> **Verdict:** `{report.Verdict.ToString().ToUpperInvariant()}` | **Sample:** `{report.SampleBytes}` bytes (`{report.SampleBits}` bits) | **Read-Only:** Yes");
+        sb.AppendLine();
+        sb.AppendLine("| Metric | Value |");
+        sb.AppendLine("| :--- | :--- |");
+        sb.AppendLine($"| Shannon Entropy (`H1`) | `{report.ShannonEntropyBitsPerByte.ToString("F5", CultureInfo.InvariantCulture)}` bits/byte |");
+        sb.AppendLine($"| Min-Entropy (`H_inf`) | `{report.MinEntropyBitsPerByte.ToString("F5", CultureInfo.InvariantCulture)}` bits/byte |");
+        sb.AppendLine($"| Monobit Frequency | ones=`{report.OnesFraction.ToString("F6", CultureInfo.InvariantCulture)}`, p=`{report.MonobitPValue.ToString("E3", CultureInfo.InvariantCulture)}` |");
+        sb.AppendLine($"| Byte Chi-Square (`df=255`) | stat=`{report.ByteChiSquareStat.ToString("F2", CultureInfo.InvariantCulture)}`, p=`{report.ByteChiSquarePValue.ToString("E3", CultureInfo.InvariantCulture)}` |");
+        sb.AppendLine($"| Runs Test (SP 800-22) | p=`{report.RunsPValue.ToString("E3", CultureInfo.InvariantCulture)}` |");
+        sb.AppendLine($"| Max \\|Autocorr\\| (lags 1–16) | `{report.MaxAbsAutocorrelation.ToString("F5", CultureInfo.InvariantCulture)}` |");
+        sb.AppendLine($"| ZLib Compression Ratio | `{report.CompressionRatio.ToString("F5", CultureInfo.InvariantCulture)}` |");
+        sb.AppendLine($"| Marsaglia `(9,-6,1)` Spectral | zeroFrac=`{report.MarsagliaModZeroFraction.ToString("F6", CultureInfo.InvariantCulture)}`, KS=`{report.MarsagliaKsStat.ToString("F5", CultureInfo.InvariantCulture)}`, p=`{report.MarsagliaKsPValue.ToString("E3", CultureInfo.InvariantCulture)}`, emptyBins=`{report.MarsagliaEmptyBinFraction.ToString("F4", CultureInfo.InvariantCulture)}` |");
+        Sp80090BHealthResult h = report.Sp80090BHealth;
+        sb.AppendLine($"| SP 800-90B RCT | `{(h.RepetitionCountPassed ? "PASS" : "FAIL")}` (maxRun=`{h.MaxRunLength}`, cutoff=`{h.RepetitionCutoff}`) |");
+        sb.AppendLine($"| SP 800-90B APT (`W={h.WindowSize}`) | `{(h.AdaptiveProportionPassed ? "PASS" : "FAIL")}` (maxWindow=`{h.MaxWindowCount}`, cutoff=`{h.AdaptiveCutoff}`) |");
+        if (attestation != null)
+        {
+            sb.AppendLine($"| Hybrid Seeder | osSeed=`{attestation.OsCsprngSeedBytes}` B, jitterRaw=`{attestation.RawJitterBytesHarvested}` B (`{attestation.ConditioningRatio}:1`), threadRace=`{attestation.UsedThreadRaceJitter}` |");
+        }
+        if (report.FailureReasons.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## Failed Checks");
+            foreach (string reason in report.FailureReasons)
+            {
+                sb.AppendLine($"- `{reason}`");
+            }
+        }
+        sb.AppendLine();
+        AppendMarkdownLegalFooter(sb, report.EvaluatedAtUtc);
+        return sb.ToString();
     }
 
     // -------------------------------------------------------------------------

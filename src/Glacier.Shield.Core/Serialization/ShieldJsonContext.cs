@@ -2,6 +2,7 @@ namespace Glacier.Shield.Core.Serialization;
 
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
+using Glacier.Shield.Core.Entropy;
 using Glacier.Shield.Core.Models;
 
 public sealed record CycloneDxProperty(
@@ -135,6 +136,11 @@ public sealed record SarifLog(
 [JsonSerializable(typeof(TlsProbeDetails))]
 [JsonSerializable(typeof(SshProbeDetails))]
 [JsonSerializable(typeof(ScanSummary))]
+[JsonSerializable(typeof(EntropyVerdict))]
+[JsonSerializable(typeof(Sp80090BHealthResult))]
+[JsonSerializable(typeof(EntropyAssessmentReport))]
+[JsonSerializable(typeof(HybridEntropyAttestation))]
+[JsonSerializable(typeof(IReadOnlyList<double>))]
 public partial class ShieldJsonContext : JsonSerializerContext
 {
 }

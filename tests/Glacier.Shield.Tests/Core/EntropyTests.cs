@@ -1,0 +1,346 @@
+namespace Glacier.Shield.Tests.Core;
+
+using System;
+using System.Buffers.Binary;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Glacier.Shield.Cli;
+using Glacier.Shield.Core.Compliance;
+using Glacier.Shield.Core.Entropy;
+using Glacier.Shield.Core.Models;
+using Glacier.Shield.Core.Reporting;
+using Glacier.Shield.Core.Serialization;
+using Xunit;
+
+public sealed class EntropyTests
+{
+    private static byte[] GenerateRanduBytes(int byteCount)
+    {
+        int wordCount = byteCount / 4;
+        byte[] buf = new byte[wordCount * 4];
+        uint state = 1; // Classic IBM RANDU odd seed
+        for (int i = 0; i < wordCount; i++)
+        {
+            state = (uint)((65539UL * state) & 0x7FFF_FFFFUL);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(i * 4, 4), state);
+        }
+
+        return buf;
+    }
+
+    [Fact]
+    public void ShannonMath_MatchesReferenceSpecialFunctionValues()
+    {
+        Assert.Equal(1.0, ShannonMath.Erfc(0.0), 12);
+        Assert.Equal(0.15729920705028513, ShannonMath.Erfc(1.0), 10);
+        Assert.Equal(2.209049699858544e-5, ShannonMath.Erfc(3.0), 9);
+        Assert.Equal(2.0 - ShannonMath.Erfc(1.0), ShannonMath.Erfc(-1.0), 12);
+
+        // Reference values from PROJECT SHANNON shannon_gauntlet_results.json (SciPy chi2.sf, df=255)
+        Assert.InRange(ShannonMath.ChiSquareSurvival(239.0, 255.0), 0.755, 0.758);
+        Assert.InRange(ShannonMath.ChiSquareSurvival(389.21, 255.0), 1.19e-7, 1.22e-7);
+
+        // Reference KS survival from PROJECT SHANNON linux_rdrand (n_tri=10922, D=0.00713 -> p=0.6324)
+        Assert.InRange(ShannonMath.KolmogorovSurvival(0.00713, 10_922), 0.625, 0.640);
+
+        // Small lambda Jacobi dual branch continuity check
+        Assert.InRange(ShannonMath.KolmogorovSurvival(0.003, 10_000), 0.99, 1.0);
+        Assert.Equal(0.0, ShannonMath.KolmogorovSurvival(0.9, 1_000));
+    }
+
+    [Fact]
+    public void Sp80090B_CutoffsMatchExpectedNistBounds()
+    {
+        // RCT cutoff: C = 1 + ceil(-log2(2^-20) / H)
+        Assert.Equal(4, Sp80090BHealthMonitor.ComputeRepetitionCutoff(8.0));
+        Assert.Equal(5, Sp80090BHealthMonitor.ComputeRepetitionCutoff(6.0));
+        Assert.Equal(21, Sp80090BHealthMonitor.ComputeRepetitionCutoff(1.0));
+
+        // APT cutoffs for B = 1 + Binomial(W - 1, 2^-H) with strict P(B >= C) <= 2^-20:
+        // Binary W=1024, H=1 -> C=590 (P=7.05e-7 <= 2^-20; NIST's unconditioned CRITBINOM(W) gives 589)
+        var binaryMonitor = new Sp80090BHealthMonitor(
+            assumedMinEntropyPerSample: 1.0,
+            alpha: Sp80090BHealthMonitor.DefaultAlpha,
+            windowSize: Sp80090BHealthMonitor.DefaultBinaryWindowSize,
+            isBinaryAlphabet: true);
+        Assert.Equal(590, binaryMonitor.AdaptiveCutoff);
+
+        var byteMonitorH8 = new Sp80090BHealthMonitor(assumedMinEntropyPerSample: 8.0);
+        Assert.Equal(14, byteMonitorH8.AdaptiveCutoff);
+
+        var byteMonitorH6 = new Sp80090BHealthMonitor(assumedMinEntropyPerSample: 6.0);
+        Assert.Equal(26, byteMonitorH6.AdaptiveCutoff);
+    }
+
+    [Fact]
+    public void Sp80090B_DetectsStuckAndBiasedStreams_AndResetsCleanly()
+    {
+        var monitor = new Sp80090BHealthMonitor(assumedMinEntropyPerSample: 6.0);
+        Assert.Equal(5, monitor.RepetitionCutoff);
+
+        // First 4 identical bytes stay healthy; 5th trips RCT.
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.True(monitor.Update(0x42));
+        }
+
+        Assert.False(monitor.Update(0x42));
+        Sp80090BHealthResult rctFail = monitor.GetResult();
+        Assert.False(rctFail.RepetitionCountPassed);
+        Assert.Equal(5, rctFail.MaxRunLength);
+
+        // Reset and test APT failure without ever tripping RCT (alternating 0xAA / 0xBB).
+        monitor.Reset();
+        byte[] alternating = new byte[512];
+        for (int i = 0; i < alternating.Length; i++)
+        {
+            alternating[i] = (i & 1) == 0 ? (byte)0xAA : (byte)0xBB;
+        }
+
+        Assert.False(monitor.Update(alternating));
+        Sp80090BHealthResult aptFail = monitor.GetResult();
+        Assert.True(aptFail.RepetitionCountPassed);
+        Assert.False(aptFail.AdaptiveProportionPassed);
+        Assert.Equal(256, aptFail.MaxWindowCount);
+
+        // Binary health test fails stuck-at-1 and passes healthy OS CSPRNG bytes.
+        byte[] allOnes = new byte[256];
+        Array.Fill(allOnes, (byte)0xFF);
+        Assert.False(Sp80090BHealthMonitor.EvaluateBits(allOnes).Passed);
+
+        byte[] random = RandomNumberGenerator.GetBytes(131_072);
+        Assert.True(Sp80090BHealthMonitor.EvaluateBytes(random).Passed);
+        Assert.True(Sp80090BHealthMonitor.EvaluateBits(random).Passed);
+    }
+
+    [Fact]
+    public void Gauntlet_OsCsprngPassesAllEightTestsAndHealthChecks()
+    {
+        byte[] data = RandomNumberGenerator.GetBytes(131_072);
+        EntropyAssessmentReport report = ShannonEntropyGauntlet.Evaluate(data, "os-csprng-test");
+
+        Assert.Equal(EntropyVerdict.Pass, report.Verdict);
+        Assert.Empty(report.FailureReasons);
+        Assert.True(report.ShannonEntropyBitsPerByte >= 7.99);
+        Assert.True(report.MinEntropyBitsPerByte >= 7.5);
+        Assert.InRange(report.OnesFraction, 0.495, 0.505);
+        Assert.True(report.CompressionRatio >= 0.995);
+        Assert.Equal(16, report.AutocorrelationLags.Count);
+        Assert.True(report.MaxAbsAutocorrelation < 0.02);
+        Assert.Equal(10_922, report.MarsagliaTripletsEvaluated);
+        Assert.True(report.MarsagliaKsPValue >= ShannonEntropyGauntlet.SignificanceAlpha);
+        Assert.True(report.Sp80090BHealth.Passed);
+    }
+
+    [Fact]
+    public void Gauntlet_StuckZeroBuffer_FailsDecisively()
+    {
+        byte[] zeros = new byte[131_072];
+        EntropyAssessmentReport report = ShannonEntropyGauntlet.Evaluate(zeros, "stuck-zero");
+
+        Assert.Equal(EntropyVerdict.Fail, report.Verdict);
+        Assert.Equal(0.0, report.ShannonEntropyBitsPerByte);
+        Assert.Equal(0.0, report.MinEntropyBitsPerByte);
+        Assert.Equal(0.0, report.OnesFraction);
+        Assert.Equal(1.0, report.MaxAbsAutocorrelation);
+        Assert.True(report.CompressionRatio < 0.05);
+        Assert.Equal(1.0, report.MarsagliaModZeroFraction);
+        Assert.Equal(0.0, report.MarsagliaKsPValue);
+        Assert.False(report.Sp80090BHealth.RepetitionCountPassed);
+        Assert.False(report.Sp80090BHealth.AdaptiveProportionPassed);
+    }
+
+    [Fact]
+    public void Gauntlet_IbmRanduLcg_FailsMarsagliaHyperplaneTest()
+    {
+        byte[] randu = GenerateRanduBytes(131_072);
+        EntropyAssessmentReport report = ShannonEntropyGauntlet.Evaluate(randu, "ctrl_randu_lcg");
+
+        Assert.Equal(EntropyVerdict.Fail, report.Verdict);
+        Assert.Equal(1.0, report.MarsagliaModZeroFraction);
+        Assert.Equal(1.0, report.MarsagliaKsStat);
+        Assert.Equal(0.0, report.MarsagliaKsPValue);
+        Assert.True(report.MarsagliaEmptyBinFraction > 0.80);
+        Assert.Contains(report.FailureReasons, static r => r.Contains("Marsaglia", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Gauntlet_MildlyBiasedHighEntropySource_ClassifiesAsRawBiased()
+    {
+        // Map uniform bytes into 0..250: retains ~7.97 bits/byte and passes Marsaglia mod 2^31
+        // uniformity while badly failing chi-square uniformity.
+        byte[] raw = RandomNumberGenerator.GetBytes(131_072);
+        for (int i = 0; i < raw.Length; i++)
+        {
+            raw[i] = (byte)(raw[i] % 251);
+        }
+
+        EntropyAssessmentReport report = ShannonEntropyGauntlet.Evaluate(raw, "modulo-251-biased");
+
+        Assert.Equal(EntropyVerdict.RawBiased, report.Verdict);
+        Assert.True(report.ShannonEntropyBitsPerByte > 7.9);
+        Assert.True(report.ByteChiSquarePValue < ShannonEntropyGauntlet.SignificanceAlpha);
+        Assert.True(report.Sp80090BHealth.RepetitionCountPassed);
+    }
+
+    [Fact]
+    public void Gauntlet_LeftoverHashLemmaSizing_AndInputValidation()
+    {
+        Assert.Equal(48, ShannonEntropyGauntlet.ComputeLeftoverHashInputBytes(256.0, 8.0, 64.0));
+        Assert.Equal(96, ShannonEntropyGauntlet.ComputeLeftoverHashInputBytes(256.0, 4.0, 64.0));
+
+        Assert.Throws<ArgumentException>(() => ShannonEntropyGauntlet.Evaluate(new byte[255], "too-small"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ShannonEntropyGauntlet.ComputeLeftoverHashInputBytes(0.0, 8.0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ShannonEntropyGauntlet.ComputeLeftoverHashInputBytes(256.0, 0.0));
+    }
+
+    [Fact]
+    public void HybridSeeder_PassesGauntlet_AndSupportsThreadRaceMode()
+    {
+        byte[] hybrid = HybridEntropySeeder.CreateSeed(131_072, out HybridEntropyAttestation attestation);
+        EntropyAssessmentReport report = ShannonEntropyGauntlet.Evaluate(hybrid, "hybrid-csprng-qpc");
+
+        Assert.Equal(EntropyVerdict.Pass, report.Verdict);
+        Assert.Equal(131_072, attestation.RequestedBytes);
+        Assert.Equal(HybridEntropySeeder.OsSeedBytes, attestation.OsCsprngSeedBytes);
+        Assert.Equal(256, attestation.RawJitterBytesHarvested);
+        Assert.Equal(8, attestation.ConditioningRatio);
+        Assert.False(attestation.UsedThreadRaceJitter);
+
+        byte[] raceBuf = new byte[16_384];
+        HybridEntropyAttestation raceAttestation = HybridEntropySeeder.Fill(raceBuf, includeThreadRaceJitter: true);
+        Assert.True(raceAttestation.UsedThreadRaceJitter);
+        Assert.Equal(EntropyVerdict.Pass, ShannonEntropyGauntlet.Evaluate(raceBuf, "hybrid-race").Verdict);
+
+        // Verify empty destination no-op and ratio guard.
+        HybridEntropyAttestation emptyAtt = HybridEntropySeeder.Fill(Span<byte>.Empty);
+        Assert.Equal(0, emptyAtt.RequestedBytes);
+        Assert.Throws<ArgumentOutOfRangeException>(() => HybridEntropySeeder.Fill(new byte[32], conditioningRatio: 2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => HybridEntropySeeder.Fill(new byte[32], conditioningRatio: HybridEntropySeeder.MaxConditioningRatio + 1));
+
+        // Ensure AOT JSON source-gen serializes attestation cleanly.
+        string json = JsonSerializer.Serialize(attestation, ShieldJsonContext.Default.HybridEntropyAttestation);
+        Assert.Contains("\"RequestedBytes\": 131072", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void HybridSeeder_Mix_NeverDegradesOsCsprngAndIncorporatesJitter()
+    {
+        byte[] osSeedA = RandomNumberGenerator.GetBytes(32);
+        byte[] osSeedB = RandomNumberGenerator.GetBytes(32);
+        byte[] zeroJitter = new byte[256];
+        byte[] jitterB = new byte[256];
+        jitterB[17] = 0x5A;
+
+        // Same OS seed, different jitter -> different output (jitter contributes).
+        byte[] out1 = new byte[64];
+        byte[] out2 = new byte[64];
+        HybridEntropySeeder.Mix(osSeedA, zeroJitter, out1);
+        HybridEntropySeeder.Mix(osSeedA, jitterB, out2);
+        Assert.NotEqual(out1, out2);
+
+        // Adversarial constant all-zero jitter, different OS seeds -> different output.
+        byte[] out3 = new byte[64];
+        HybridEntropySeeder.Mix(osSeedB, zeroJitter, out3);
+        Assert.NotEqual(out1, out3);
+
+        // Even with constant all-zero jitter, 131 KiB output from fresh OS seed passes full gauntlet.
+        byte[] largeOut = new byte[131_072];
+        HybridEntropySeeder.Mix(RandomNumberGenerator.GetBytes(32), zeroJitter, largeOut);
+        Assert.Equal(EntropyVerdict.Pass, ShannonEntropyGauntlet.Evaluate(largeOut, "adversarial-zero-jitter").Verdict);
+    }
+
+    [Fact]
+    public async Task Cli_EntropyCommand_CoversOsHybridFileAndSafetyGuards()
+    {
+        string tempDir = Directory.CreateTempSubdirectory("glacier_shield_entropy_").FullName;
+        try
+        {
+            // 1. OS CSPRNG text output
+            using (var stdout = new StringWriter())
+            using (var stderr = new StringWriter())
+            {
+                int code = await ShieldCliApp.RunAsync(["entropy", "--sample-os-csprng", "--format", "text"], stdout, stderr);
+                Assert.Equal(0, code);
+                string text = stdout.ToString();
+                Assert.Contains("Verdict:             PASS", text, StringComparison.Ordinal);
+                Assert.Contains(ShieldDeclarations.CodeChangeDateUtc, text, StringComparison.Ordinal);
+                Assert.Contains("READ-ONLY", text, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // 2. Hybrid JSON output via source-gen ShieldJsonContext
+            using (var stdout = new StringWriter())
+            using (var stderr = new StringWriter())
+            {
+                int code = await ShieldCliApp.RunAsync(["entropy", "--sample-hybrid", "--bytes", "16384", "--format", "json"], stdout, stderr);
+                Assert.Equal(0, code);
+                using var doc = JsonDocument.Parse(stdout.ToString());
+                Assert.Equal("glacier-shield-report/1.0", doc.RootElement.GetProperty("schema").GetString());
+                Assert.Equal("entropy", doc.RootElement.GetProperty("reportType").GetString());
+                Assert.True(doc.RootElement.GetProperty("declarations").GetProperty("readOnly").GetBoolean());
+                Assert.Equal("Pass", doc.RootElement.GetProperty("report").GetProperty("Verdict").GetString());
+            }
+
+            // 3. Failing --file with --fail-on-entropy-fail returns exit code 1
+            string zeroPath = Path.Combine(tempDir, "zeros.bin");
+            await File.WriteAllBytesAsync(zeroPath, new byte[4096]);
+            using (var stdout = new StringWriter())
+            using (var stderr = new StringWriter())
+            {
+                int code = await ShieldCliApp.RunAsync(
+                    ["entropy", "--file", zeroPath, "--fail-on-entropy-fail"],
+                    stdout,
+                    stderr);
+                Assert.Equal(1, code);
+                Assert.Contains("FAIL", stdout.ToString(), StringComparison.Ordinal);
+            }
+
+            // 4. SafeReportWriter blocks overwriting the audited input file
+            using (var stdout = new StringWriter())
+            using (var stderr = new StringWriter())
+            {
+                int code = await ShieldCliApp.RunAsync(
+                    ["entropy", "--file", zeroPath, "--out", zeroPath, "--overwrite-report"],
+                    stdout,
+                    stderr);
+                Assert.Equal(2, code);
+                Assert.Contains(ShieldDeclarations.CodeChangeDateUtc, stderr.ToString(), StringComparison.Ordinal);
+            }
+
+            // 5. Markdown report written cleanly to safe output path
+            string goodPath = Path.Combine(tempDir, "good.bin");
+            string mdOut = Path.Combine(tempDir, "report.md");
+            await File.WriteAllBytesAsync(goodPath, RandomNumberGenerator.GetBytes(131_072));
+            using (var stdout = new StringWriter())
+            using (var stderr = new StringWriter())
+            {
+                int code = await ShieldCliApp.RunAsync(
+                    ["entropy", "--file", goodPath, "--format", "markdown", "--out", mdOut],
+                    stdout,
+                    stderr);
+                Assert.Equal(0, code);
+                Assert.True(File.Exists(mdOut));
+                string md = await File.ReadAllTextAsync(mdOut);
+                Assert.Contains("Glacier.Shield Entropy Health Gauntlet", md, StringComparison.Ordinal);
+                Assert.Contains(ShieldDeclarations.CodeChangeDateUtc, md, StringComparison.Ordinal);
+            }
+
+            // 6. Invalid argument combinations return exit code 2
+            using (var stdout = new StringWriter())
+            using (var stderr = new StringWriter())
+            {
+                Assert.Equal(2, await ShieldCliApp.RunAsync(["entropy"], stdout, stderr));
+                Assert.Equal(2, await ShieldCliApp.RunAsync(["entropy", "--sample-os-csprng", "--sample-hybrid"], stdout, stderr));
+                Assert.Equal(2, await ShieldCliApp.RunAsync(["entropy", "--sample-os-csprng", "--bytes", "128"], stdout, stderr));
+                Assert.Equal(2, await ShieldCliApp.RunAsync(["entropy", "--sample-os-csprng", "--assumed-min-entropy", "9"], stdout, stderr));
+                Assert.Equal(2, await ShieldCliApp.RunAsync(["entropy", "--sample-os-csprng", "--format", "sarif"], stdout, stderr));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+}
